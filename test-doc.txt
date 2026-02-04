@@ -1,0 +1,1 @@
+Turbopuffer is a serverless vector database built on object storage. It offers 10x cost savings compared to traditional vector databases. The system uses S3 for storage and NVMe SSD with memory cache for compute. Cold queries for 1 million vectors take p90=444ms, while warm queries are just p50=8ms. Turbopuffer supports both vector search and BM25 full-text search.

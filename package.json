@@ -7,7 +7,11 @@
     "start": "node server.js",
     "dev": "node server.js"
   },
-  "keywords": ["rag", "turbopuffer", "document-qa"],
+  "keywords": [
+    "rag",
+    "turbopuffer",
+    "document-qa"
+  ],
   "author": "",
   "license": "ISC",
   "engines": {
@@ -23,6 +27,7 @@
     "multer": "^2.0.2",
     "openai": "^6.17.0",
     "pdf-parse": "^2.4.5",
-    "uuid": "^13.0.0"
+    "uuid": "^13.0.0",
+    "xlsx": "^0.18.5"
   }
 }

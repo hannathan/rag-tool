@@ -8,8 +8,9 @@ const { v4: uuidv4 } = require('uuid');
 const Database = require('better-sqlite3');
 const Turbopuffer = require('@turbopuffer/turbopuffer').default;
 const OpenAI = require('openai');
-const pdfParse = require('pdf-parse');
+const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
+const XLSX = require('xlsx');
 
 const app = express();
 const PORT = process.env.PORT || 3800;
@@ -82,29 +83,34 @@ db.exec(`
 // UTILITY FUNCTIONS
 // =====================
 
-// Chunk text into smaller pieces
-function chunkText(text, maxChunkSize = 1000, overlap = 200) {
+// Chunk text into smaller pieces with page tracking
+function chunkTextWithPages(pages, maxChunkSize = 1000, overlap = 200) {
   const chunks = [];
-  const sentences = text.split(/(?<=[.!?])\s+/);
-  let currentChunk = '';
   
-  for (const sentence of sentences) {
-    if ((currentChunk + sentence).length > maxChunkSize && currentChunk) {
-      chunks.push(currentChunk.trim());
-      // Keep overlap
-      const words = currentChunk.split(' ');
-      const overlapWords = words.slice(-Math.floor(overlap / 5));
-      currentChunk = overlapWords.join(' ') + ' ' + sentence;
-    } else {
-      currentChunk += (currentChunk ? ' ' : '') + sentence;
+  for (const pageData of pages) {
+    const { page, text } = pageData;
+    if (!text || text.trim().length < 20) continue;
+    
+    const sentences = text.split(/(?<=[.!?])\s+/);
+    let currentChunk = '';
+    
+    for (const sentence of sentences) {
+      if ((currentChunk + sentence).length > maxChunkSize && currentChunk) {
+        chunks.push({ text: currentChunk.trim(), page });
+        const words = currentChunk.split(' ');
+        const overlapWords = words.slice(-Math.floor(overlap / 5));
+        currentChunk = overlapWords.join(' ') + ' ' + sentence;
+      } else {
+        currentChunk += (currentChunk ? ' ' : '') + sentence;
+      }
+    }
+    
+    if (currentChunk.trim().length > 50) {
+      chunks.push({ text: currentChunk.trim(), page });
     }
   }
   
-  if (currentChunk.trim()) {
-    chunks.push(currentChunk.trim());
-  }
-  
-  return chunks.filter(c => c.length > 50); // Filter tiny chunks
+  return chunks;
 }
 
 // Generate embeddings
@@ -116,18 +122,49 @@ async function generateEmbeddings(texts) {
   return response.data.map(d => d.embedding);
 }
 
-// Parse document based on type
-async function parseDocument(filePath, mimeType) {
+// Parse document based on type - returns { text, pages } where pages is array of {page, text}
+async function parseDocument(filePath, mimeType, filename) {
   const buffer = fs.readFileSync(filePath);
+  const ext = filename ? filename.split('.').pop().toLowerCase() : '';
   
-  if (mimeType === 'application/pdf') {
-    const data = await pdfParse(buffer);
-    return data.text;
-  } else if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+  if (mimeType === 'application/pdf' || ext === 'pdf') {
+    const parser = new PDFParse({ data: buffer });
+    const result = await parser.getText();
+    // Try to get per-page text
+    const pages = [];
+    if (result.pages) {
+      for (let i = 0; i < result.pages.length; i++) {
+        pages.push({ page: i + 1, text: result.pages[i]?.text || '' });
+      }
+    } else {
+      // Fallback: treat whole document as page 1
+      pages.push({ page: 1, text: result.text });
+    }
+    return { text: result.text, pages };
+  } else if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || ext === 'docx') {
     const result = await mammoth.extractRawText({ buffer });
-    return result.value;
-  } else if (mimeType === 'text/plain' || mimeType === 'text/markdown') {
-    return buffer.toString('utf-8');
+    return { text: result.value, pages: [{ page: 1, text: result.value }] };
+  } else if (mimeType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || ext === 'xlsx' || ext === 'xls') {
+    // Excel file - treat each sheet as a "page"
+    const workbook = XLSX.read(buffer, { type: 'buffer' });
+    let text = '';
+    const pages = [];
+    for (let i = 0; i < workbook.SheetNames.length; i++) {
+      const sheetName = workbook.SheetNames[i];
+      const sheet = workbook.Sheets[sheetName];
+      const sheetText = `Sheet: ${sheetName}\n${XLSX.utils.sheet_to_txt(sheet)}`;
+      text += '\n' + sheetText;
+      pages.push({ page: i + 1, text: sheetText, sheetName });
+    }
+    return { text, pages };
+  } else if (ext === 'csv') {
+    const workbook = XLSX.read(buffer, { type: 'buffer' });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    const text = XLSX.utils.sheet_to_txt(sheet);
+    return { text, pages: [{ page: 1, text }] };
+  } else if (mimeType === 'text/plain' || mimeType === 'text/markdown' || ext === 'txt' || ext === 'md') {
+    const text = buffer.toString('utf-8');
+    return { text, pages: [{ page: 1, text }] };
   } else {
     // Try as text
     return buffer.toString('utf-8');
@@ -210,14 +247,24 @@ app.post('/api/namespaces/:id/upload', upload.array('files', 20), async (req, re
   
   for (const file of req.files) {
     try {
-      // Parse document
-      const text = await parseDocument(file.path, file.mimetype);
+      console.log(`Processing: ${file.originalname} (${file.mimetype})`);
       
-      // Chunk text
-      const chunks = chunkText(text);
+      // Parse document - returns { text, pages }
+      const parsed = await parseDocument(file.path, file.mimetype, file.originalname);
+      console.log(`Extracted text length: ${parsed?.text?.length || 0} chars, ${parsed?.pages?.length || 0} pages`);
+      
+      if (!parsed?.text || parsed.text.trim().length < 50) {
+        console.log(`No content or too short`);
+        results.push({ filename: file.originalname, error: 'No content extracted - PDF may be scanned/image-based' });
+        continue;
+      }
+      
+      // Chunk text with page tracking
+      const chunks = chunkTextWithPages(parsed.pages);
+      console.log(`Created ${chunks.length} chunks`);
       
       if (chunks.length === 0) {
-        results.push({ filename: file.originalname, error: 'No content extracted' });
+        results.push({ filename: file.originalname, error: 'No content extracted after chunking' });
         continue;
       }
       
@@ -227,14 +274,15 @@ app.post('/api/namespaces/:id/upload', upload.array('files', 20), async (req, re
       
       for (let i = 0; i < chunks.length; i += batchSize) {
         const batchChunks = chunks.slice(i, i + batchSize);
-        const embeddings = await generateEmbeddings(batchChunks);
+        const embeddings = await generateEmbeddings(batchChunks.map(c => c.text));
         
         for (let j = 0; j < batchChunks.length; j++) {
           allRows.push({
             id: uuidv4(),
             vector: embeddings[j],
-            text: batchChunks[j],
+            text: batchChunks[j].text,
             filename: file.originalname,
+            page: batchChunks[j].page,
             chunk_index: i + j,
           });
         }
@@ -300,8 +348,8 @@ app.post('/api/namespaces/:id/query', async (req, res) => {
     const ns = tpuf.namespace(req.params.id);
     const results = await ns.query({
       rank_by: ['vector', 'ANN', questionEmbedding],
-      top_k: 5,
-      include_attributes: ['text', 'filename', 'chunk_index'],
+      top_k: 4,
+      include_attributes: true,  // Get all attributes (page may not exist on old docs)
     });
     
     if (!results.rows || results.rows.length === 0) {
@@ -311,9 +359,9 @@ app.post('/api/namespaces/:id/query', async (req, res) => {
       });
     }
     
-    // Build context from retrieved chunks
+    // Build context from retrieved chunks with page numbers
     const context = results.rows.map((row, i) => 
-      `[Source ${i + 1}: ${row.attributes.filename}]\n${row.attributes.text}`
+      `[Source ${i + 1}: ${row.filename}, Page ${row.page || 1}]\n${row.text}`
     ).join('\n\n---\n\n');
     
     // Get chat history for context
@@ -347,12 +395,13 @@ Be concise but thorough. Cite which source documents you're drawing from when re
     
     const answer = completion.choices[0].message.content;
     
-    // Save to chat history
+    // Save to chat history with page numbers
     const sources = results.rows.map(r => ({
-      filename: r.attributes.filename,
-      chunk_index: r.attributes.chunk_index,
-      distance: r.$dist,
-      preview: r.attributes.text.slice(0, 200) + '...'
+      filename: r.filename,
+      page: r.page || 1,
+      chunk_index: r.chunk_index,
+      distance: r['$dist'],
+      preview: r.text.slice(0, 200) + '...'
     }));
     
     db.prepare(`
